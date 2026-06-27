@@ -1,0 +1,104 @@
+name: coalition-market
+version: "1.0.0"
+description: >
+  Multi-agent negotiation environment where 4 LLM agents trade resources,
+  form coalitions, and race to complete construction goals.
+  Tests cooperation, strategic betrayal, and theory-of-mind reasoning.
+
+theme: multi-agent-interactions
+tags:
+  - negotiation
+  - coalition-formation
+  - resource-allocation
+  - theory-of-mind
+  - partial-observability
+
+authors:
+  - OpenEnv Hackathon 2026
+
+# OpenEnv base class used
+environment_type: MCPEnvironment
+
+# Gym-style API
+api:
+  reset:
+    method: POST
+    path: /reset
+    body:
+      seed: integer (optional)
+      max_rounds: integer (optional, default 12)
+  step:
+    method: POST
+    path: /step
+    body:
+      session_id: string
+      agent_actions:
+        type: object
+        description: Map of agent_id to action string
+        example:
+          A: "propose_trade(B, {Iron: 1}, {Stone: 2})"
+          B: "accept_trade(abc123)"
+          C: "form_coalition([A, C], share resources)"
+          D: "build_project()"
+  close:
+    method: POST
+    path: /close
+    body:
+      session_id: string
+  health:
+    method: GET
+    path: /health
+
+# Observation space (per agent)
+observation_space:
+  type: dict
+  fields:
+    round: integer
+    max_rounds: integer
+    agent_id: string
+    my_goal: string
+    my_goal_requirements: object
+    my_inventory: object
+    my_missing_goods: object
+    my_coalition: object (nullable)
+    all_inventories: object
+    completed: object
+    pending_trades_for_me: array
+    my_sent_trades: array
+    recent_events: array
+
+# Action space
+action_space:
+  type: discrete_text
+  actions:
+    - propose_trade(TO_AGENT, {GOOD: QTY}, {GOOD: QTY})
+    - accept_trade(TRADE_ID)
+    - reject_trade(TRADE_ID)
+    - form_coalition([AGENT_IDS], GOAL_DESCRIPTION)
+    - build_project()
+    - pass()
+
+# Reward space (per agent, per step)
+reward_space:
+  type: float
+  range: [-1.0, 2.0]
+  dimensions:
+    task_completion: "+1.0 when agent completes its construction goal"
+    coalition_bonus: "+0.3 per active coalition partner"
+    efficiency_penalty: "-0.05 per round elapsed"
+    betrayal_penalty: "-0.4 when agent breaks a coalition"
+    trade_progress: "+0.1 per missing good received via trade"
+
+# Episode settings
+episode:
+  max_steps: 12
+  num_agents: 4
+  agent_ids: [A, B, C, D]
+  termination: all_agents_complete OR max_rounds_reached
+
+# Deployment
+deployment:
+  platform: huggingface-spaces
+  sdk: docker
+  port: 8000
+  health_endpoint: /health
