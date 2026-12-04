@@ -153,7 +153,7 @@ def make_reward_functions(config: Config) -> list[Callable]:
         scorer = RubricScorer()
         scores: list[float] = []
         for idx, (comp, aid, snap_json, others_json) in enumerate(
-            zip(actions, agent_id, state_snapshot, other_actions)
+            zip(actions, agent_id, state_snapshot, other_actions, strict=True)
         ):
             if not snap_json:
                 fallback = (

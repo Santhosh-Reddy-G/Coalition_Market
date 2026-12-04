@@ -78,7 +78,7 @@ def test_live_reward_env_matches_rollout_and_differentiates_completions():
         state_snapshot=[s["state_snapshot"] for s in head],
         other_actions=[s["other_actions"] for s in head],
     )
-    for got, expected in zip(live_scores, [s["reward"] for s in head]):
+    for got, expected in zip(live_scores, [s["reward"] for s in head], strict=True):
         assert got == pytest.approx(expected)
 
     # 2. Different completions for the same prompt produce distinct rewards
