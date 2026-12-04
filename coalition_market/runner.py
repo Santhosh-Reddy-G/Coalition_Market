@@ -53,6 +53,7 @@ class EnvClient(Protocol):
     def reset(self, body: dict) -> dict: ...
     def step(self, body: dict) -> dict: ...
     def close(self, body: dict) -> dict: ...
+    def health(self) -> dict: ...
 
 
 class HttpEnvClient:
@@ -85,6 +86,21 @@ class HttpEnvClient:
                 if attempt == self.retries - 1:
                     break
         raise RuntimeError(f"{path} unreachable after {self.retries} attempts: {last}")
+
+    def health(self) -> dict:
+        """Read ``/health``.
+
+        Callers use this to check the *version* before collecting data: a
+        pre-fix server accepts a request naming a ``difficulty`` it does not
+        implement and answers as though it had, so "is it reachable?" is not
+        the same question as "is it the environment I think it is?".
+        """
+        request = urllib.request.Request(f"{self.base_url}/health", method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return json.loads(response.read())
+        except Exception as exc:
+            raise RuntimeError(f"/health unreachable at {self.base_url}: {exc}") from exc
 
     def reset(self, body: dict) -> dict:
         return self._post("/reset", body)
@@ -124,6 +140,9 @@ class InProcessEnvClient:
 
     def close(self, body: dict) -> dict:
         return self._client.post("/close", json=body).json()
+
+    def health(self) -> dict:
+        return self._client.get("/health").json()
 
 
 # ---------------------------------------------------------------------------

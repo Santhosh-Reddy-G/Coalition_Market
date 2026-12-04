@@ -12,10 +12,23 @@
 # `training/train.py --config` both take this path.
 
 env:
-  # Where the environment lives. The Hugging Face Space for training rollouts;
-  # "inprocess" runs the FastAPI app in the same process, which is what CI and
-  # local measurement use so results come from the working tree.
-  url: https://santhosh-14146-coalition-market-env.hf.space
+  # Where the environment lives. "inprocess" runs the FastAPI app in the same
+  # process, from the working tree.
+  #
+  # inprocess is the default for training on purpose. A deployed Space is a
+  # second copy of the rules that drifts: a pre-fix server has no `difficulty`
+  # field, Pydantic drops unknown fields silently, and a run pointed at it
+  # returns a complete, cheerful dataset collected entirely from the old fixed
+  # scenario with no error anywhere. Running the environment from the same
+  # commit as the training code removes that whole class of failure, and makes
+  # the result reproducible from the repository rather than from whatever
+  # happens to be deployed.
+  #
+  # Point this at the Space when you specifically want to exercise the
+  # deployment (a demo, the submission, a latency check). train.py checks the
+  # reported version and refuses anything that is not 2.x.
+  url: inprocess
+  # space_url: https://santhosh-14146-coalition-market-env.hf.space
   max_rounds: 12
   # Difficulty for training rollouts. 0.0 deliberately, not 0.5: measured over
   # 12 seeds per level, the heuristic `greedy_trade` baseline completes 31% of

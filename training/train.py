@@ -147,17 +147,60 @@ def make_reward_functions(config: Config) -> list[Callable]:
 # ---------------------------------------------------------------------------
 
 
+REQUIRED_ENV_MAJOR = 2
+
+
 def make_env_client(config: Config) -> EnvClient:
+    """Connect to the environment, and refuse a version that would lie quietly.
+
+    The check matters more than it looks. A pre-fix server's ``ResetRequest``
+    has no ``difficulty`` field, and Pydantic drops unknown fields silently, so
+    pointing a training run at a stale deployment returns a complete, cheerful
+    run collected entirely from the old fixed, globally infeasible, exploitable
+    scenario -- with no error raised anywhere, and a plausible number at the
+    end. Failing loudly here is the only place that is cheap.
+    """
     if config.env.in_process:
-        log.info("environment: in-process FastAPI app")
+        log.info("environment: in-process FastAPI app (from the working tree)")
         return InProcessEnvClient()
+
     log.info("environment: %s", config.env.url)
     client = HttpEnvClient(config.env.url)
-    # Fail now, with a clear message, rather than 40 episodes in.
-    probe = client.reset({"seed": 0, "max_rounds": config.env.max_rounds})
+
+    health = client.health()
+    version = str(health.get("version", "0"))
+    major = version.split(".")[0]
+    if major != str(REQUIRED_ENV_MAJOR):
+        raise SystemExit(
+            f"the environment at {config.env.url} reports version {version}, "
+            f"but this pipeline needs {REQUIRED_ENV_MAJOR}.x.\n"
+            "  A pre-fix server ignores `difficulty` instead of rejecting it, so "
+            "rollouts would come from the old fixed scenario and the run would "
+            "look fine and mean nothing.\n"
+            "  Fix: redeploy the Space from this commit, or set "
+            "`env.url: inprocess` in config.yaml to run the environment from "
+            "the working tree."
+        )
+
+    # Confirm the instance generator is actually reachable through it: a 2.x
+    # server must return a seeded instance with a solvability certificate.
+    probe = client.reset({"seed": 0, "max_rounds": config.env.max_rounds, "difficulty": 0.0})
     if "session_id" not in probe:
         raise SystemExit(f"environment at {config.env.url} is not answering: {probe}")
+    instance = probe.get("info", {}).get("instance") or {}
     client.close({"session_id": probe["session_id"]})
+    if "certificate" not in instance or "max_completable" not in instance:
+        raise SystemExit(
+            f"the environment at {config.env.url} answered /reset without an "
+            "instance certificate, so it is not serving generated instances.\n"
+            "  Redeploy the Space from this commit, or use `env.url: inprocess`."
+        )
+    log.info(
+        "environment ok: version %s, instance generator live "
+        "(seed 0 difficulty 0.0 -> max_completable %s)",
+        version,
+        instance["max_completable"],
+    )
     return client
 
 
