@@ -25,11 +25,13 @@ Changes from v1
 * Rewards are computed *before* the round counter advances, from a potential
   snapshot taken before any action is applied, so the shaping term lines up
   with the step that earned it.
-* The parser tolerates the shapes an LLM actually emits -- code fences, an
-  ``Action:`` prefix, trailing punctuation, smart quotes -- and reports a
-  typed ``action_type`` of ``unparsed`` when it genuinely cannot read one.
-  Every rejection is priced by the environment, not left to a training-time
-  regex that cannot see game state.
+* Action parsing moved to :mod:`coalition_market.actions`, so the server, the
+  training-time format reward and the prompt all read the same definition of
+  the action language.  In v1 those were three separate definitions and they
+  disagreed.  The parser tolerates the shapes an LLM actually emits -- code
+  fences, an ``Action:`` prefix, trailing punctuation, smart quotes -- and
+  every rejection is priced by the environment, not by a regex that cannot see
+  game state.
 * ``/step`` asserts goods conservation after every step and surfaces the
   result in ``info``, so a transfer bug shows up as a failed episode rather
   than as a mysteriously good reward.
@@ -39,7 +41,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import sys
 import uuid
 
@@ -52,13 +53,15 @@ from pydantic import BaseModel, Field
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from market_state import MAX_TRADE_QTY, MarketState  # noqa: E402
+from market_state import MarketState  # noqa: E402
 from reward import (  # noqa: E402
     RewardBreakdown,
     RubricScorer,
     episode_summary,
     snapshot_potentials,
 )
+
+from coalition_market.actions import ParseError, parse_action  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -316,195 +319,55 @@ def get_state(session_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Action parsing
+# Action application
 # ---------------------------------------------------------------------------
-
-#: Every verb the environment accepts.  Kept here as the single source of truth
-#: so the prompt, the training-time format check and the parser cannot drift
-#: apart the way they did in v1.
-ACTION_VERBS: tuple[str, ...] = (
-    "propose_trade",
-    "accept_trade",
-    "reject_trade",
-    "form_coalition",
-    "accept_coalition",
-    "reject_coalition",
-    "leave_coalition",
-    "build_project",
-    "pass",
-)
-
-_FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*|\s*```\s*$")
-_PREFIX = re.compile(r"^\s*(?:my\s+)?(?:action|answer|response)\s*[:\-]\s*", re.I)
-_SMART = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
-
-
-def normalise_action(raw: str) -> str:
-    """Strip the wrappers an instruction-tuned model puts around its answer.
-
-    Code fences, an ``Action:`` lead-in, backticks, surrounding quotes, bullet
-    markers, trailing punctuation and smart quotes.  v1 rejected all of these
-    as ``unknown`` even though the intent was unambiguous, and the training-time
-    format reward disagreed with the parser on 36% of realistic outputs.
-    Normalising in one place, used by both, removes the disagreement.
-    """
-    text = (raw or "").translate(_SMART).strip()
-    text = _FENCE.sub("", text).strip()
-    # Take the first line that contains a known verb, else the first line.
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if lines:
-        text = next(
-            (ln for ln in lines if any(v + "(" in ln for v in ACTION_VERBS)), lines[0]
-        )
-    text = _PREFIX.sub("", text).strip()
-    text = text.strip("`").strip()
-    text = re.sub(r"^[-*•]\s*", "", text)
-    text = text.strip().strip('"').strip("'").strip()
-    text = re.sub(r"[.;,\s]+$", "", text)
-    return text
 
 
 def apply_action(market: MarketState, agent_id: str, raw: str) -> tuple[bool, str, str]:
-    """Parse and apply one action string.
+    """Parse one action string and apply it.
 
-    Returns ``(success, message, action_type)``.  ``action_type`` is the verb
-    when one was recognised, ``"unparsed"`` when no verb could be read, and
-    ``"malformed"`` when the verb was clear but its arguments were not -- a
-    distinction the evaluation harness uses to separate "the model does not
-    know the syntax" from "the model chose an illegal move".
+    Returns ``(success, message, action_type)``.  Parsing is delegated to
+    :mod:`coalition_market.actions`, which is the same code the training-time
+    format reward uses -- in v1 the parser and that reward were separate
+    implementations and disagreed on 8 of 22 realistic model outputs.
+
+    ``action_type`` is the verb when one was applied, ``"unparsed"`` when no
+    verb could be read and ``"malformed"`` when the verb was clear but its
+    arguments were not.  The evaluation harness uses that split to tell "does
+    not know the syntax" apart from "chose an illegal move".
     """
-    text = normalise_action(raw)
-
-    verb = next((v for v in ACTION_VERBS if text.startswith(v + "(")), None)
-    if verb is None:
-        return False, f"Could not read an action from {raw!r}", "unparsed"
-    if not text.endswith(")"):
-        return False, f"Unbalanced parentheses in {text!r}", "malformed"
-
-    inner = text[len(verb) + 1 : -1].strip()
-
     try:
-        if verb == "propose_trade":
-            to_agent, offer, ask = _parse_propose_trade(inner)
-            ok, msg = market.propose_trade(agent_id, to_agent, offer, ask)
-        elif verb == "accept_trade":
-            ok, msg = market.accept_trade(agent_id, _clean_id(inner))
-        elif verb == "reject_trade":
-            ok, msg = market.reject_trade(agent_id, _clean_id(inner))
-        elif verb == "form_coalition":
-            partners, desc = _parse_form_coalition(inner)
-            ok, msg = market.form_coalition(agent_id, partners, desc)
-        elif verb == "accept_coalition":
-            ok, msg = market.accept_coalition(agent_id, _clean_id(inner))
-        elif verb == "reject_coalition":
-            ok, msg = market.reject_coalition(agent_id, _clean_id(inner))
-        elif verb == "leave_coalition":
-            ok, msg = market.leave_coalition(agent_id)
-        elif verb == "build_project":
-            ok, msg = market.build_project(agent_id)
-        else:  # pass
-            ok, msg = True, "Agent passed this round"
-    except ValueError as exc:
-        log.debug("[MALFORMED] agent=%s action=%r error=%s", agent_id, raw, exc)
-        return False, f"Malformed {verb}: {exc}", "malformed"
+        action = parse_action(raw)
+    except ParseError as exc:
+        kind = "unparsed" if "no action verb" in str(exc) else "malformed"
+        log.debug("[%s] agent=%s action=%r error=%s", kind.upper(), agent_id, raw, exc)
+        return False, f"Could not read an action: {exc}", kind
+
+    verb = action.verb
+    if verb == "propose_trade":
+        ok, msg = market.propose_trade(
+            agent_id, action.to_agent or "", action.offer, action.ask
+        )
+    elif verb == "accept_trade":
+        ok, msg = market.accept_trade(agent_id, action.target_id or "")
+    elif verb == "reject_trade":
+        ok, msg = market.reject_trade(agent_id, action.target_id or "")
+    elif verb == "form_coalition":
+        ok, msg = market.form_coalition(
+            agent_id, list(action.partners), action.description
+        )
+    elif verb == "accept_coalition":
+        ok, msg = market.accept_coalition(agent_id, action.target_id or "")
+    elif verb == "reject_coalition":
+        ok, msg = market.reject_coalition(agent_id, action.target_id or "")
+    elif verb == "leave_coalition":
+        ok, msg = market.leave_coalition(agent_id)
+    elif verb == "build_project":
+        ok, msg = market.build_project(agent_id)
+    else:  # pass
+        ok, msg = True, "Agent passed this round"
 
     return ok, msg, verb
-
-
-def _clean_id(s: str) -> str:
-    out = s.strip().strip("\"'").lstrip("#").strip()
-    if not out:
-        raise ValueError("missing id")
-    if not re.fullmatch(r"[0-9a-fA-F]{4,32}", out):
-        raise ValueError(f"{out!r} is not an id")
-    return out.lower()
-
-
-def _parse_propose_trade(inner: str) -> tuple[str, dict[str, int], dict[str, int]]:
-    """``B, {Iron: 1, Coal: 1}, {Stone: 2}`` -> ``("B", {...}, {...})``."""
-    if "," not in inner:
-        raise ValueError("expected a target agent and two goods bundles")
-    to_agent, rest = inner.split(",", 1)
-    to_agent = to_agent.strip().strip("\"'")
-    to_agent = re.sub(r"^agent\s+", "", to_agent, flags=re.I).strip()
-    if to_agent.upper() == "ANY":
-        to_agent = "ANY"
-    elif len(to_agent) == 1:
-        to_agent = to_agent.upper()
-    offer, ask = _parse_two_dicts(rest)
-    return to_agent, offer, ask
-
-
-def _parse_form_coalition(inner: str) -> tuple[list[str], str]:
-    """``[B, C], share stone for clay`` -> ``(["B", "C"], "share stone for clay")``.
-
-    The description is optional; v1's training-time regex required one and
-    penalised its absence while the parser accepted it happily.
-    """
-    if "[" in inner and "]" in inner:
-        start, end = inner.index("["), inner.index("]")
-        agents_str = inner[start + 1 : end]
-        desc = inner[end + 1 :].lstrip(",").strip()
-    else:
-        agents_str, _, desc = inner.partition(",")
-        desc = desc.strip()
-    partners = [
-        re.sub(r"^agent\s+", "", a.strip().strip("\"'"), flags=re.I).strip().upper()
-        for a in agents_str.split(",")
-        if a.strip()
-    ]
-    if not partners:
-        raise ValueError("no partner agents named")
-    return partners, desc
-
-
-def _parse_two_dicts(s: str) -> tuple[dict[str, int], dict[str, int]]:
-    """Read two consecutive brace literals, either of which may be empty."""
-    dicts: list[dict[str, int]] = []
-    depth, current = 0, ""
-    for ch in s:
-        if ch == "{":
-            depth += 1
-            current += ch
-        elif ch == "}":
-            depth -= 1
-            current += ch
-            if depth == 0:
-                dicts.append(_parse_simple_dict(current))
-                current = ""
-        elif depth > 0:
-            current += ch
-    if len(dicts) != 2:
-        raise ValueError(f"expected 2 goods bundles, found {len(dicts)}")
-    return dicts[0], dicts[1]
-
-
-def _parse_simple_dict(s: str) -> dict[str, int]:
-    """``{Iron: 1, Coal: 2}`` or ``{"Iron": 1}`` or ``{}``.
-
-    Quantity validation lives in :class:`MarketState`, which owns the rules;
-    this only turns text into a dict and refuses what is not a whole number.
-    """
-    body = s.strip().lstrip("{").rstrip("}").strip()
-    out: dict[str, int] = {}
-    if not body:
-        return out
-    for part in body.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        key, sep, val = part.partition(":")
-        if not sep:
-            raise ValueError(f"expected 'Good: qty', got {part!r}")
-        good = key.strip().strip("\"'").title()
-        raw_qty = val.strip().strip("\"'")
-        if not re.fullmatch(r"-?\d{1,4}", raw_qty):
-            raise ValueError(f"quantity for {good} must be a whole number, got {raw_qty!r}")
-        qty = int(raw_qty)
-        if abs(qty) > MAX_TRADE_QTY * 10:
-            raise ValueError(f"quantity for {good} is out of range: {qty}")
-        out[good] = out.get(good, 0) + qty
-    return out
 
 
 # ---------------------------------------------------------------------------
