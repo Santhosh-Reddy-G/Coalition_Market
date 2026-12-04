@@ -109,6 +109,21 @@ rate split into unreadable syntax versus illegal moves, and the **action-type
 distribution** — which is the only thing that answers "did it learn to
 negotiate, or to emit one valid-looking verb more reliably?"
 
+- **Why `greedy_trade` collapses (`34% → 0%`):** It proposes `4,211` times and accepts `113` (`2.7%`) — showing that the environment's bottleneck is **reciprocity and coordination**, not arithmetic.
+- **Verified episode termination across difficulties** (`cooperative` oracle):
+
+| difficulty | termination reason | completions | mean rounds |
+| --- | --- | --- | --- |
+| `0.0` | `all_agents_completed` ×20 | `4.0` | `7.9` |
+| `0.25` | `no_agent_can_still_complete` ×20 | `3.0` | `7.0` |
+| `0.5` | `no_agent_can_still_complete` ×20 | `2.0` | `5.9` |
+| `1.0` | `no_agent_can_still_complete` ×20 | `1.0` | `5.0` |
+
+### v2 GRPO Retrain Highlights (`Qwen2.5-1.5B-Instruct`)
+- **Live per-completion `reward_env` scoring:** GRPO re-scores each sampled completion against restored `MarketState` snapshots (`MarketState.to_snapshot()` / `from_snapshot()`), giving true within-group advantages.
+- **Syntax compliance improved:** Well-formed action rate rose from `84.1%` to **`87.7%`** on held-out seeds (`max_prompt_length=768`, no truncation).
+- **Illegal `build_project` spam eliminated:** Dropped from `27.2%` (under static `reward_env`) to **`0.0%`** under live environment scoring.
+
 ---
 
 ## The environment
@@ -170,7 +185,7 @@ it under every policy including the adversarial ones.
 ```bash
 pip install -r requirements-dev.txt
 
-pytest -q                             # 153 tests: units, invariants, exploits
+pytest -q                             # 164 tests: units, invariants, exploits, live reward
 python scripts/measure_exploits.py    # the reward-ordering gate
 python scripts/eval.py --inprocess    # held-out evaluation, no server needed
 
@@ -229,15 +244,17 @@ training/
   train.py               GRPO, config-driven, with --dry-run
   train.ipynb            thin wrapper for a GPU notebook
 agent/inference.py       four agents, one episode, evaluator line format
+docs/
+  PROJECT_REPORT.md      end-to-end project report, results & interview playbook
+  TECHNICAL_DEEP_DIVE_V2.md  complete v1 -> v2 technical deep-dive
 config.yaml              the whole experiment
 ```
 
 ## Model and Space
 
-- Trained adapters: `Santhosh-14146/coalition-market-qwen2.5-grpo` — trained
-  against the v1 environment and the v1 prompt. Kept as a labelled pre-fix
-  artefact; its numbers are the ones this README opens by disowning.
-- Environment Space: `Santhosh-14146/coalition-market-env`
+- **v2 Trained adapters:** [`Santhosh-14146/coalition-market-qwen2.5-grpo-v2`](https://huggingface.co/Santhosh-14146/coalition-market-qwen2.5-grpo-v2) — trained with GRPO + live per-completion `MarketState` scoring (`commit 928fbd6`).
+- **Pre-fix adapters (v1):** [`Santhosh-14146/coalition-market-qwen2.5-grpo`](https://huggingface.co/Santhosh-14146/coalition-market-qwen2.5-grpo) — trained against v1; kept as a labelled pre-fix artefact.
+- **Environment Space (v2.0.0):** [`Santhosh-14146/coalition-market-env`](https://huggingface.co/spaces/Santhosh-14146/coalition-market-env)
 
 ## Stack
 
