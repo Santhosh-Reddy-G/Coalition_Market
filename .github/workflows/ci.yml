@@ -33,9 +33,20 @@ jobs:
         # Exits non-zero if any degenerate policy ties or beats cooperation.
         run: python scripts/measure_exploits.py --out assets/exploits_ci.json
 
+      - name: Held-out evaluation smoke test
+        run: python scripts/eval.py --inprocess --seeds 10000 10004 --out assets/eval_ci.json
+
+      - name: Training pipeline dry run
+        # Exercises config loading, rollout collection, dataset construction,
+        # the reward functions and evaluation, with no GPU. Catches a broken
+        # pipeline here rather than 40 minutes into a Kaggle session.
+        run: python training/train.py --dry-run --episodes 4 --output-dir /tmp/ci-dry
+
       - name: Upload measurement
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: exploit-measurement
-          path: assets/exploits_ci.json
+          name: measurements
+          path: |
+            assets/exploits_ci.json
+            assets/eval_ci.json

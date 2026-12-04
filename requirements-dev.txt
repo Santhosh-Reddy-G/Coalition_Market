@@ -1,4 +1,8 @@
-# Development and CI only.
+# Development, CI and training.
 -r requirements.txt
 pytest>=8.0
 ruff>=0.5
+# Optional: config.yaml is read by a small built-in parser when PyYAML is
+# absent, so CI needs no extra dependency for it. Installed here because the
+# fallback covers only the shapes the current config uses.
+pyyaml>=6.0

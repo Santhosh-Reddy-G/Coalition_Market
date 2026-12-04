@@ -19,3 +19,9 @@ ignore = [
 "environment/server.py" = ["E402"]
 "tests/conftest.py" = ["E402"]
 "scripts/*.py" = ["E402"]
+"training/train.py" = ["E402"]
+"agent/inference.py" = ["E402"]
+# Notebooks are still linted -- undefined names and unused imports are worth
+# catching there too -- but a notebook cell legitimately sets up sys.path
+# before importing, and cell-local import ordering is not a defect.
+"*.ipynb" = ["E402", "I001"]

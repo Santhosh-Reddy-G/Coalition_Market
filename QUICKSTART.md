@@ -1,175 +1,113 @@
-# Quick Start Guide — Coalition Market
+# Quickstart
 
-## Prerequisites
-- Python 3.8+
-- CUDA 11.8+ (for GPU training) or CPU-only setup
-- Git
-
-## Step 1: Get API Credentials (5 minutes)
-
-### 1a. Hugging Face Token
-- Go to https://huggingface.co/settings/tokens
-- Click "New token" → select "Write" access
-- Copy the token: `hf_xxxx...`
-
-### 1b. OpenAI API Key
-- Go to https://platform.openai.com/api-keys
-- Click "Create new secret key"
-- Copy the key: `sk-proj-xxxx...`
-
-### 1c. Your HF Username
-- Visit https://huggingface.co/settings/profile
-- Copy your username (e.g., `Santhosh-14146`)
-
----
-
-## Step 2: Configure Environment (1 minute)
-
-Copy `.env.example` to `.env` and fill in your credentials:
+## 1. Install
 
 ```bash
-cp .env.example .env
+git clone https://github.com/Santhosh-Reddy-G/Coalition_Market.git
+cd Coalition_Market
+pip install -r requirements-dev.txt
 ```
 
-Edit `.env`:
-```
-HF_TOKEN=YOUR_HF_TOKEN_HERE
-HF_USERNAME=Santhosh-14146
-OPENAI_API_KEY=YOUR_HF_TOKEN_HERE
-ENV_SPACE_URL=http://localhost:8000
-```
+`requirements.txt` alone is enough to *run* the environment; the dev file adds
+pytest and ruff, which you want before changing anything about the reward.
 
-**⚠️ IMPORTANT:** Add `.env` to `.gitignore` (already done) to never commit credentials.
-
----
-
-## Step 3: Install Dependencies (5-10 minutes)
+## 2. Check it works
 
 ```bash
-# Install core dependencies
-pip install -r requirements.txt
-
-# Install training dependencies
-pip install unsloth trl peft accelerate bitsandbytes datasets matplotlib
-
-# (Optional) For GPU support
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+pytest -q                             # 153 tests
+python scripts/measure_exploits.py    # must print ORDERING HOLDS
 ```
 
-**Verify installation:**
-```bash
-python setup.py
-```
+`measure_exploits.py` exits non-zero if any degenerate scripted policy ties or
+beats the cooperative one. That is the gate worth watching: it is the property
+the whole reward design exists to satisfy, and v1 failed it by 45x.
 
-Expected output:
-```
-✓ .env file is valid
-✓ All dependencies installed
-✓ Environment server can start
-✓ Notebook found
-```
-
----
-
-## Step 4: Start the Environment Server (Terminal 1)
+## 3. Run the environment
 
 ```bash
-# From project root
-python -m uvicorn environment.server:app --reload --port 8000
+uvicorn environment.server:app --port 7860
+
+curl localhost:7860/health
+curl -X POST localhost:7860/reset -H 'Content-Type: application/json' \
+     -d '{"seed": 5, "difficulty": 0.25}'
 ```
 
-You should see:
-```
-INFO:     Uvicorn running on http://127.0.0.1:8000
-```
+`/reset` returns the instance it generated, including `max_completable` — the
+proven number of agents that can finish — and the `certificate` that realises
+it. `difficulty` runs 0.0 (every agent can finish) to 1.0 (only one can), or
+pass `want_completable` to name the winner count directly.
 
-**Verify it's running:**
-```bash
-curl http://localhost:8000/health
-# Should return: {"status": "ok", ...}
-```
-
----
-
-## Step 5: Run the Training Notebook (Terminal 2)
+No server needed for evaluation; `--inprocess` runs the app in the same
+process, which is also what CI does so the numbers come from the working tree:
 
 ```bash
-# Navigate to project root
-cd coalition_market
-
-# Start Jupyter
-jupyter notebook training/train.ipynb
+python scripts/eval.py --inprocess
 ```
 
-**Then in the notebook:**
-1. Cell 0 should load credentials from `.env` automatically ✓
-2. Run Cell 1 (install dependencies) — this may take 5-10 minutes
-3. Run Cell 2-28 in order (full training runs ~60 minutes on GPU)
+## 4. Training
 
-**What each cell does:**
-- **Cells 0-2**: Setup & login
-- **Cells 3-5**: Collect baseline episodes (random policy)
-- **Cells 6-10**: Load Qwen model with quantization
-- **Cells 11-18**: Collect training data (rollouts)
-- **Cells 19-22**: Run GRPO training
-- **Cells 23-28**: Evaluate & save results
+Every setting lives in `config.yaml`. Read it before changing anything — the
+comments explain why training runs at difficulty 0.0–0.25 rather than 0.5, and
+why the strategic bonus is off.
 
----
+**Dry run first.** This exercises config loading, rollout collection, dataset
+construction, the reward functions and held-out evaluation, with a scripted
+stand-in instead of the model and no GPU. Three seconds here beats finding a
+broken pipeline forty minutes into a Kaggle session:
+
+```bash
+python training/train.py --dry-run --episodes 4
+```
+
+Then the real run:
+
+```bash
+export HF_TOKEN=hf_...
+python training/train.py --config config.yaml --output-dir outputs/run
+python scripts/eval.py --compare outputs/run/eval_before.json \
+                                 outputs/run/eval_after.json
+```
+
+On Kaggle or Colab, open `training/train.ipynb` — it is a thin wrapper around
+`train.py`, so the notebook cannot describe a different experiment from the one
+the script runs.
+
+Artefacts land in the output directory: `eval_before.json`, `eval_after.json`,
+`rollouts.json`, `adapters/`, and `run_record.json` — which names the commit,
+whether the tree was dirty, the config fingerprint, the dependency versions and
+the seed ranges. That record is what makes a reported number checkable.
+
+## 5. Running the agents
+
+```bash
+export OPENAI_API_KEY=sk-...          # or HF_TOKEN with API_BASE_URL set
+export ENV_URL=http://localhost:7860
+export MODEL_NAME=gpt-4.1-mini
+export SEED=0 DIFFICULTY=0.0
+python agent/inference.py
+```
+
+`inference.py` sends the prompt from `coalition_market/prompt.py` — the same
+one training uses. In v1 these were two different prompts, so the published
+adapters were optimised against a prompt the runner never sent.
 
 ## Troubleshooting
 
-### ❌ "Cannot reach environment at http://localhost:8000"
-**Fix:** Make sure Terminal 1 is still running the server. Check with `curl http://localhost:8000/health`
+**`pytest` fails on `test_cooperation_achieves_the_proven_maximum`** — the
+oracle could not realise a provable maximum. Either the certificate is wrong or
+the action space cannot express it; in both cases no learned policy could do
+better, so fix this before measuring anything.
 
-### ❌ "HF_TOKEN not set or placeholder"
-**Fix:** Edit `.env` and make sure you filled in the actual tokens (not the examples)
+**`measure_exploits.py` prints ORDERING VIOLATED** — a reward change made a
+degenerate policy competitive again. The named tests in
+`tests/test_exploits.py` say which exploit reopened.
 
-### ❌ "ImportError: No module named 'unsloth'"
-**Fix:** Reinstall with `pip install --force-reinstall unsloth`
+**`load_config` raises on an unknown key** — deliberate. A typo in a
+hyperparameter name that silently falls back to a default is how a run ends up
+not matching its own record.
 
-### ❌ "CUDA out of memory"
-**Fix:** Reduce batch sizes in the notebook, or use CPU-only mode (slower but works)
+**`train.py` exits with "no CUDA device found"** — use `--dry-run`, which needs
+no GPU.
 
----
-
-## After Training
-
-Once training completes, the notebook will:
-1. ✅ Save a reward curve plot to `assets/reward_curve.png`
-2. ✅ Upload the trained model to HuggingFace Hub at `Santhosh-14146/coalition-market-qwen2.5-grpo`
-3. ✅ Print final metrics (baseline vs. trained performance)
-
----
-
-## Next Steps (Optional)
-
-### Deploy to HuggingFace Spaces (5-10 minutes)
-
-Once you've verified training works locally:
-
-1. Create a new Space on HF: https://huggingface.co/new-space
-   - Name: `coalition-market-env`
-   - SDK: `Docker`
-   - License: MIT
-   - Visibility: Public
-
-2. Push your repo:
-   ```bash
-   git remote add hf https://huggingface.co/spaces/Santhosh-14146/coalition-market-env
-   git push hf main
-   ```
-
-3. Update `.env` with the new Space URL:
-   ```
-   ENV_SPACE_URL=https://Santhosh-14146-coalition-market-env.hf.space
-   ```
-
----
-
-## Questions?
-
-- Check the README.md for project details
-- Review `environment/market_state.py` for game mechanics
-- Check `training/train.ipynb` for training hyperparameters
-
-Good luck! 🚀
+**The HF Space is asleep** — `HttpEnvClient` retries, but a cold Space can take
+30 seconds to wake. Hit `/health` once before starting a long run.
