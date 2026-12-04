@@ -1,0 +1,21 @@
+# Deliberately a short rule set. A lint gate in CI is only useful if a failure
+# means something is wrong, so this enables the checks that catch real defects
+# (undefined names, unused imports, shadowed builtins, import order) and leaves
+# style opinions alone.
+line-length = 100
+target-version = "py311"
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+  "E501",  # line length is handled by the formatter, not by failing the build
+  "B008",  # FastAPI's Depends/Field defaults are the documented idiom
+]
+
+[lint.per-file-ignores]
+# The environment server and the test harness both insert sys.path entries so
+# that modules resolve whether the process starts at the repo root or inside
+# environment/; imports therefore cannot all sit at the top of the file.
+"environment/server.py" = ["E402"]
+"tests/conftest.py" = ["E402"]
+"scripts/*.py" = ["E402"]

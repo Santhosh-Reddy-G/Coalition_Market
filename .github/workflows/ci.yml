@@ -1,0 +1,41 @@
+name: CI
+
+# The exploit suite is the point of this workflow. A reward function is only
+# as safe as the last commit that ran the policies against it, so the gate
+# that fails the build is "playing the game is still the best-scoring policy".
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check coalition_market environment tests scripts
+
+      - name: Unit, invariant and exploit tests
+        run: pytest -q
+
+      - name: Reward ordering gate
+        # Exits non-zero if any degenerate policy ties or beats cooperation.
+        run: python scripts/measure_exploits.py --out assets/exploits_ci.json
+
+      - name: Upload measurement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exploit-measurement
+          path: assets/exploits_ci.json

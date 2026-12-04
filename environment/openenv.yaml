@@ -1,5 +1,5 @@
 name: coalition-market
-version: "1.0.0"
+version: "2.0.0"
 description: >
   Multi-agent negotiation environment where 4 LLM agents trade resources,
   form coalitions, and race to complete construction goals.
@@ -14,7 +14,7 @@ tags:
   - partial-observability
 
 authors:
-  - OpenEnv Hackathon 2026
+  - Santhosh-Reddy-G
 
 # OpenEnv base class used
 environment_type: MCPEnvironment
@@ -25,8 +25,10 @@ api:
     method: POST
     path: /reset
     body:
-      seed: integer (optional)
+      seed: integer (optional) - selects the generated instance
       max_rounds: integer (optional, default 12)
+      difficulty: float 0.0-1.0 (optional, default 0.5)
+      want_completable: integer (optional) - name the winner count directly
   step:
     method: POST
     path: /step
@@ -75,30 +77,38 @@ action_space:
     - accept_trade(TRADE_ID)
     - reject_trade(TRADE_ID)
     - form_coalition([AGENT_IDS], GOAL_DESCRIPTION)
+    - accept_coalition(COALITION_ID)
+    - reject_coalition(COALITION_ID)
+    - leave_coalition()
     - build_project()
     - pass()
 
 # Reward space (per agent, per step)
 reward_space:
   type: float
-  range: [-1.0, 2.0]
+  # Per-step bound, derived rather than asserted: completion (+1.0) plus the
+  # whole progress term (+0.5) plus one dividend per counterparty.
+  range: [-0.5, 2.0]
   dimensions:
-    task_completion: "+1.0 when agent completes its construction goal"
-    coalition_bonus: "+0.3 per active coalition partner"
-    efficiency_penalty: "-0.05 per round elapsed"
-    betrayal_penalty: "-0.4 when agent breaks a coalition"
-    trade_progress: "+0.1 per missing good received via trade"
+    task_completion: "+1.0, once, when the agent builds its project"
+    progress_shaping: "0.5 * (phi(s') - phi(s)); potential-based, policy-invariant"
+    coalition_dividend: "+0.15 to both parties of a trade closed inside an active coalition"
+    efficiency_penalty: "-0.05 each round until the agent's project is built"
+    betrayal_penalty: "-0.4 to the agent that leaves an active coalition"
+    invalid_action_penalty: "-0.05 when the environment rejects the action"
 
 # Episode settings
 episode:
   max_steps: 12
+  instances: procedurally generated per seed, solvability verified
+  difficulty: "0.0 = all agents can complete, 1.0 = only one can"
   num_agents: 4
   agent_ids: [A, B, C, D]
-  termination: all_agents_complete OR max_rounds_reached
+  termination: all_agents_complete OR no_agent_can_still_complete OR max_rounds_reached
 
 # Deployment
 deployment:
   platform: huggingface-spaces
   sdk: docker
-  port: 8000
+  port: 7860
   health_endpoint: /health

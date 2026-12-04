@@ -11,10 +11,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy environment server code
 COPY environment/ ./environment/
+COPY coalition_market/ ./coalition_market/
 
 # Set environment variables
 ENV PORT=7860
 ENV MAX_ROUNDS=12
+ENV DIFFICULTY=0.5
 
 # Expose port
 EXPOSE 7860
