@@ -205,6 +205,67 @@ def make_env_client(config: Config) -> EnvClient:
 
 
 # ---------------------------------------------------------------------------
+# Cost, before it is spent
+# ---------------------------------------------------------------------------
+
+#: Rough seconds per generation for a 4-bit 1.5B model on a T4, ~48 new tokens.
+#: A range, because batch size, prompt length and thermal throttling all move
+#: it; it is here to put a run on the right side of an hour, not to be precise.
+T4_SECONDS_PER_GENERATION = (0.8, 2.5)
+
+#: Past this, warn. A Kaggle session is 12 hours and the weekly GPU budget is
+#: 30, so a quiet four-hour evaluation is the kind of thing you want to know
+#: about at startup rather than discover at hour three.
+GENERATION_WARN_THRESHOLD = 6000
+
+
+def report_generation_budget(
+    config: Config, n_agents: int, episodes: int, *, base_eval: bool
+) -> int:
+    """Log how many model calls this run will make, and roughly how long.
+
+    v1 reported a 56-minute run and no budget at all, which is fine until an
+    evaluation grid sized for scripted policies gets pointed at a model: the
+    full 40-seed by 5-difficulty grid is 9,600 generations a pass, and two
+    passes is most of a day on a T4. Printing the number first makes that a
+    decision instead of a surprise.
+    """
+    per_episode = config.env.max_rounds * n_agents
+    rollout = episodes * per_episode
+    eval_episodes = len(config.eval.model_seed_list()) * len(
+        config.eval.model_difficulties
+    )
+    eval_passes = 2 if base_eval else 1
+    evaluation = eval_episodes * per_episode * eval_passes * config.eval.repeats
+    total = rollout + evaluation
+
+    low = total * T4_SECONDS_PER_GENERATION[0] / 3600
+    high = total * T4_SECONDS_PER_GENERATION[1] / 3600
+
+    log.info("generation budget (model calls, excluding GRPO's own sampling):")
+    log.info("  rollouts     %6d  (%d episodes x %d agent-steps)", rollout, episodes, per_episode)
+    log.info(
+        "  evaluation   %6d  (%d episodes x %d passes)",
+        evaluation,
+        eval_episodes,
+        eval_passes,
+    )
+    log.info("  total        %6d  -> roughly %.1f-%.1f h of T4 generation", total, low, high)
+    log.info(
+        "  GRPO adds %d generations per step on top (num_generations=%d)",
+        config.grpo.num_generations,
+        config.grpo.num_generations,
+    )
+    if total > GENERATION_WARN_THRESHOLD:
+        log.warning(
+            "that is above %d generations. To cut it: lower rollout.episodes, "
+            "or shrink eval.model_seeds / eval.model_difficulties in config.yaml.",
+            GENERATION_WARN_THRESHOLD,
+        )
+    return total
+
+
+# ---------------------------------------------------------------------------
 # Rollouts
 # ---------------------------------------------------------------------------
 
@@ -475,6 +536,8 @@ def main(argv: list[str] | None = None) -> int:
         start = config.instances.eval_seeds[0]
         config.instances.eval_seeds = [start, start + 3]
         config.instances.eval_difficulties = [0.0, 0.5]
+        config.eval.model_seeds = [start, start + 2]
+        config.eval.model_difficulties = [0.0]
         config.validate()
     if args.eval_seeds:
         config.instances.eval_seeds = list(args.eval_seeds)
@@ -493,6 +556,16 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     client = make_env_client(config)
+
+    probe = client.reset({"seed": 0, "max_rounds": config.env.max_rounds})
+    n_agents = len(probe.get("agent_ids") or probe.get("observations") or [1, 2, 3, 4])
+    client.close({"session_id": probe["session_id"]})
+    report_generation_budget(
+        config,
+        n_agents,
+        args.episodes if args.episodes is not None else config.rollout.episodes,
+        base_eval=not args.skip_base_eval,
+    )
 
     if args.dry_run:
         model = tokenizer = None

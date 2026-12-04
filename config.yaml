@@ -89,7 +89,11 @@ grpo:
   lr_scheduler_type: cosine
   max_grad_norm: 0.3
   num_generations: 4
-  max_prompt_length: 512
+  # 768, not 512. Measured over two policies x four difficulties x six seeds,
+  # the worst-case prompt is ~618 tokens (831-char system prompt plus a
+  # 1024-char observation). At 512 GRPO silently truncates, and what goes is
+  # the tail of the observation -- the recent events and the "Action:" cue.
+  max_prompt_length: 768
   max_completion_length: 48
   # KL penalty against the base model.
   beta: 0.01
@@ -120,3 +124,12 @@ eval:
   # Baselines every report must include, so the model is never compared only
   # against random.
   baselines: [random_pool, all_pass, greedy_trade, cooperative]
+  # Grid for the model, kept much smaller than the scripted one. A scripted
+  # policy costs microseconds an episode; the model costs one generation per
+  # agent per round, so the full 40-seed x 5-difficulty grid is 9,600
+  # generations a pass and roughly a day of T4 time across the two passes.
+  # These 8 seeds are a subset of instances.eval_seeds and stay disjoint from
+  # training; difficulties match the training regime. train.py prints the
+  # projected generation count at startup before anything is spent.
+  model_seeds: [10000, 10008]
+  model_difficulties: [0.0, 0.25]

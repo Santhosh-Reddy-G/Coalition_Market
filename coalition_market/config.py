@@ -132,6 +132,17 @@ class EvalConfig:
     repeats: int = 1
     confidence: float = 0.95
     baselines: Sequence[str] = ("random_pool", "all_pass", "greedy_trade", "cooperative")
+    #: Grid for LLM policies, which is deliberately much smaller than the
+    #: scripted one. A scripted policy costs microseconds an episode; a 1.5B
+    #: model costs one generation per agent per round, so the full
+    #: 40-seed x 5-difficulty grid is 9,600 generations per evaluation pass and
+    #: roughly a day of T4 time for the two passes. These seeds are a subset of
+    #: ``instances.eval_seeds`` and stay disjoint from training.
+    model_seeds: Sequence[int] = (10000, 10008)
+    model_difficulties: Sequence[float] = (0.0, 0.25)
+
+    def model_seed_list(self) -> list[int]:
+        return list(range(int(self.model_seeds[0]), int(self.model_seeds[1])))
 
 
 @dataclass
@@ -164,6 +175,14 @@ class Config:
             for level in levels:
                 if not 0.0 <= float(level) <= 1.0:
                     raise ValueError(f"{name} contains {level}, must be in [0.0, 1.0]")
+        model_seeds = set(self.eval.model_seed_list())
+        if not model_seeds:
+            raise ValueError("eval.model_seeds is an empty range")
+        if model_seeds & set(self.instances.train_seed_list()):
+            raise ValueError(
+                "eval.model_seeds overlaps the training range: the model would "
+                "be evaluated on instances it trained on"
+            )
         if self.grpo.num_generations < 2:
             raise ValueError(
                 "GRPO needs num_generations >= 2: the advantage is the spread "

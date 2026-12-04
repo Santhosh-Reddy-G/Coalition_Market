@@ -328,15 +328,35 @@ _SYNTAX: dict[str, tuple[str, str]] = {
 }
 
 
-def describe_action_language(indent: str = "  ") -> str:
+#: Terse clarifications for the compact listing. Only where the syntax alone is
+#: genuinely ambiguous -- an empty bundle, and the fact that a coalition needs
+#: the other side to agree.
+_HINTS = {
+    "propose_trade": "   TO is an agent or ANY; either bundle may be {}",
+    "form_coalition": "   takes effect only once every invitee accepts",
+    "build_project": "   only works when nothing is missing",
+}
+
+
+def describe_action_language(indent: str = "  ", *, compact: bool = True) -> str:
     """Render the action list for a prompt, from :data:`ACTION_VERBS`.
 
     Generated rather than written out, so a verb added to the environment
-    cannot be missing from the prompt the model is trained and served on.
+    cannot go missing from the prompt the model is trained and served on.
+
+    ``compact`` keeps it to one line per verb, which is what the prompt uses.
+    The prose descriptions below are for documentation; carrying them in the
+    prompt cost about 250 tokens of the per-round budget, which took the
+    worst-case prompt over the configured ``max_prompt_length`` and would have
+    had GRPO truncating the tail of every observation -- the recent events and
+    the "Action:" cue -- without saying so.
     """
     lines = []
     for verb in ACTION_VERBS:
         syntax, blurb = _SYNTAX[verb]
-        lines.append(f"{indent}{syntax}")
-        lines.append(f"{indent}    {blurb}")
+        if compact:
+            lines.append(f"{indent}{syntax}{_HINTS.get(verb, '')}")
+        else:
+            lines.append(f"{indent}{syntax}")
+            lines.append(f"{indent}    {blurb}")
     return "\n".join(lines)

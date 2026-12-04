@@ -202,7 +202,15 @@ def evaluate(
         difficulties if difficulties is not None else config.instances.eval_difficulties
     )
     seeds = list(seeds if seeds is not None else config.instances.eval_seed_list())
-    names = list(config.eval.baselines) + list((extra_policies or {}).keys())
+    extra_names = list((extra_policies or {}).keys())
+    names = list(config.eval.baselines) + extra_names
+
+    # LLM policies get a smaller grid. A scripted policy costs microseconds an
+    # episode; a model costs one generation per agent per round, so the full
+    # grid is thousands of generations per pass. Sizing both the same is how an
+    # evaluation ends up costing more GPU time than the training it evaluates.
+    model_seeds = set(config.eval.model_seed_list())
+    model_difficulties = set(config.eval.model_difficulties)
 
     per_cell: dict[str, dict[str, list[EpisodeResult]]] = {n: {} for n in names}
 
@@ -220,8 +228,13 @@ def evaluate(
             client.close({"session_id": probe["session_id"]})
 
             for name in names:
+                is_model = bool(extra_policies) and name in extra_policies
+                if is_model and (
+                    seed not in model_seeds or difficulty not in model_difficulties
+                ):
+                    continue
                 for repeat in range(config.eval.repeats):
-                    if extra_policies and name in extra_policies:
+                    if is_model:
                         policy = extra_policies[name]
                         if hasattr(policy, "reset"):
                             policy.reset()  # type: ignore[attr-defined]
@@ -244,7 +257,11 @@ def evaluate(
             config,
             eval_seeds=[seeds[0], seeds[-1]] if seeds else [],
             eval_difficulties=difficulties,
+            model_seeds=list(config.eval.model_seeds),
+            model_difficulties=list(config.eval.model_difficulties),
             policies=names,
+            scripted_policies=list(config.eval.baselines),
+            model_policies=extra_names,
         ),
         "headline": HEADLINE,
         "policies": {},
@@ -256,9 +273,17 @@ def evaluate(
             for difficulty, results in per_cell[name].items()
         }
         pooled = [r for results in per_cell[name].values() for r in results]
+        if not pooled:
+            continue
         entry = {
             "overall": _aggregate(pooled, config.eval.confidence),
             "by_difficulty": by_difficulty,
+            # Named explicitly so a reader never compares a model measured on
+            # 16 episodes against a baseline measured on 200 without noticing.
+            "grid": (
+                "model" if name in extra_names else "scripted",
+            )[0],
+            "episodes": len(pooled),
         }
         policy = (extra_policies or {}).get(name)
         if policy is not None and hasattr(policy, "report"):
@@ -284,7 +309,10 @@ def render(report: Mapping[str, object]) -> str:
         f"Held-out evaluation  |  commit {str(record.get('git_commit'))[:8]}"
         f"{' (dirty)' if record.get('git_dirty') else ''}"
         f"  |  config {record.get('config_fingerprint')}",
-        f"Seeds {record.get('eval_seeds')}  difficulties {record.get('eval_difficulties')}",
+        f"Scripted grid: seeds {record.get('eval_seeds')} x "
+        f"difficulties {record.get('eval_difficulties')}",
+        f"Model grid:    seeds {record.get('model_seeds')} x "
+        f"difficulties {record.get('model_difficulties')}",
         "",
         "Completion rate against the provable maximum, with "
         f"{int(100 * 0.95)}% bootstrap CI:",
@@ -315,9 +343,10 @@ def render(report: Mapping[str, object]) -> str:
 
     lines += ["", "  Pooled over all difficulties:", ""]
     lines.append(
-        f"  {'policy':14} {'compl.':>9} {'welfare':>9} {'trades':>8} {'invalid':>9} {'rounds':>8}"
+        f"  {'policy':14} {'compl.':>9} {'welfare':>9} {'trades':>8} {'invalid':>9} "
+        f"{'rounds':>8}   episodes"
     )
-    lines.append("  " + "-" * 62)
+    lines.append("  " + "-" * 74)
     for name, entry in sorted(
         policies.items(), key=lambda kv: -kv[1]["overall"]["completion_rate_mean"]
     ):
@@ -326,6 +355,7 @@ def render(report: Mapping[str, object]) -> str:
             f"  {name:14} {o['completion_rate_mean']:>8.0%} "
             f"{o['social_welfare_mean']:>9.2f} {o['trades_completed_mean']:>8.2f} "
             f"{o['invalid_action_rate_mean']:>8.0%} {o['rounds_mean']:>8.1f}"
+            f"   n={entry.get('episodes', o['episodes'])}"
         )
 
     for name, entry in policies.items():
