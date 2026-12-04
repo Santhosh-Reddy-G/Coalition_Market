@@ -1,11 +1,11 @@
 {
   "record": {
-    "timestamp_utc": "2026-12-04T07:36:20+00:00",
-    "git_commit": "689b2123a64ddbf797bb8db2ba1a17362d9af0d7",
+    "timestamp_utc": "2026-12-04T09:17:03+00:00",
+    "git_commit": "4c63210bf3203559a8f6c093cad1c9f069ee6818",
     "git_branch": "main",
     "git_dirty": true,
-    "config_path": "/home/claude/work/config.yaml",
-    "config_fingerprint": "1fd16aad2a12",
+    "config_path": "C:\\Users\\G SANTHOSH REDDY\\OneDrive\\Desktop\\coalition_market\\config.yaml",
+    "config_fingerprint": "8994ce422c33",
     "config": {
       "env": {
         "url": "inprocess",
@@ -67,7 +67,7 @@
         "lr_scheduler_type": "cosine",
         "max_grad_norm": 0.3,
         "num_generations": 4,
-        "max_prompt_length": 512,
+        "max_prompt_length": 768,
         "max_completion_length": 48,
         "beta": 0.01,
         "optim": "adamw_8bit",
@@ -89,17 +89,25 @@
           "all_pass",
           "greedy_trade",
           "cooperative"
+        ],
+        "model_seeds": [
+          10000,
+          10008
+        ],
+        "model_difficulties": [
+          0.0,
+          0.25
         ]
       }
     },
     "versions": {
-      "python": "3.13.18",
-      "torch": "not installed",
-      "transformers": "not installed",
-      "trl": "not installed",
-      "peft": "not installed",
+      "python": "3.12.6",
+      "torch": "2.12.1+cpu",
+      "transformers": "5.5.0",
+      "trl": "0.24.0",
+      "peft": "0.19.1",
       "unsloth": "not installed",
-      "fastapi": "0.165.1"
+      "fastapi": "0.111.0"
     },
     "eval_seeds": [
       10000,
@@ -112,12 +120,27 @@
       0.75,
       1.0
     ],
+    "model_seeds": [
+      10000,
+      10008
+    ],
+    "model_difficulties": [
+      0.0,
+      0.25
+    ],
     "policies": [
       "random_pool",
       "all_pass",
       "greedy_trade",
       "cooperative"
-    ]
+    ],
+    "scripted_policies": [
+      "random_pool",
+      "all_pass",
+      "greedy_trade",
+      "cooperative"
+    ],
+    "model_policies": []
   },
   "headline": "completion_rate",
   "policies": {
@@ -357,7 +380,9 @@
             "max_rounds_reached": 20
           }
         }
-      }
+      },
+      "grid": "scripted",
+      "episodes": 100
     },
     "all_pass": {
       "overall": {
@@ -559,7 +584,9 @@
             "max_rounds_reached": 20
           }
         }
-      }
+      },
+      "grid": "scripted",
+      "episodes": 100
     },
     "greedy_trade": {
       "overall": {
@@ -795,7 +822,9 @@
             "max_rounds_reached": 20
           }
         }
-      }
+      },
+      "grid": "scripted",
+      "episodes": 100
     },
     "cooperative": {
       "overall": {
@@ -1034,7 +1063,9 @@
             "no_agent_can_still_complete": 20
           }
         }
-      }
+      },
+      "grid": "scripted",
+      "episodes": 100
     }
   }
 }
