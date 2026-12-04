@@ -153,6 +153,20 @@ class Instance:
     def requirements(self, agent_id: str) -> dict[str, int]:
         return dict(CONSTRUCTION_GOALS[self.goals[agent_id]])
 
+    def missing_at_start(self, agent_id: str) -> dict[str, int]:
+        """What ``agent_id`` is short of before any trading.
+
+        Non-empty for every agent in every generated instance: that is one of
+        the generator's guarantees, and it is what makes trading mandatory
+        rather than incidental.
+        """
+        inventory = self.inventories[agent_id]
+        return {
+            g: q - inventory.get(g, 0)
+            for g, q in self.requirements(agent_id).items()
+            if q > inventory.get(g, 0)
+        }
+
     def supply(self) -> dict[str, int]:
         return {
             g: sum(self.inventories[a].get(g, 0) for a in self.agent_ids)

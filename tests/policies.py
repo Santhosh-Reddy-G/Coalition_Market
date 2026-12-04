@@ -219,6 +219,117 @@ class RandomPool:
 
 
 # ---------------------------------------------------------------------------
+# A real heuristic, using only what an agent can see
+# ---------------------------------------------------------------------------
+
+
+class GreedyTrade:
+    """Trade sensibly using observable information only.
+
+    No certificate, no knowledge of other agents' goals, no global plan -- just
+    the four rules a person would write down after reading the observation
+    format once:
+
+    1. build when you can;
+    2. accept an offer that hands you something you are missing and asks only
+       for something you do not need;
+    3. otherwise offer a surplus good to somebody who publicly holds what you
+       are short of;
+    4. otherwise pass.
+
+    This is the baseline that actually matters. A learned policy beating
+    ``random_pool`` says very little -- v1's random baseline scored 9.12 purely
+    by stumbling into the coalition exploit. Beating a competent heuristic is
+    the claim worth making, and losing to one is worth knowing.
+    """
+
+    name = "greedy_trade"
+
+    def __call__(self, observations: Observations, round_index: int) -> Actions:
+        actions: Actions = {}
+        for agent in observations:
+            obs = observations[agent]
+            inventory = dict(obs["my_inventory"])
+            missing = dict(obs.get("my_missing_goods") or {})
+            required = dict(obs.get("my_goal_requirements") or {})
+            surplus = {
+                g: q - required.get(g, 0)
+                for g, q in inventory.items()
+                if q > required.get(g, 0)
+            }
+
+            can_build = obs.get("i_can_build")
+            if can_build is None:
+                can_build = not missing
+            if can_build and not obs["completed"].get(agent):
+                actions[agent] = "build_project()"
+                continue
+
+            # Accept anything free, and anything that helps and costs only
+            # surplus.  Taking a free good you do not need is still right: it
+            # becomes something to pay with later, and refusing it was most of
+            # why an earlier version of this baseline looked weaker than it is.
+            offers = obs.get("pending_trades_for_me", [])
+            useful = [
+                t
+                for t in offers
+                if not t["ask"]
+                or (
+                    any(g in missing for g in t["offer"])
+                    and all(surplus.get(g, 0) >= q for g, q in t["ask"].items())
+                )
+            ]
+            if useful:
+                # Prefer the offer that closes the most of our shortfall.
+                useful.sort(
+                    key=lambda t: sum(
+                        min(q, missing.get(g, 0)) for g, q in t["offer"].items()
+                    ),
+                    reverse=True,
+                )
+                actions[agent] = f"accept_trade({useful[0]['trade_id']})"
+                continue
+
+            # Offer a surplus good to somebody who publicly holds what we need.
+            target = self._pick_counterparty(obs, agent, missing)
+            if target and surplus:
+                good, qty = sorted(missing.items())[0]
+                pay_good = max(surplus, key=lambda g: surplus[g])
+                actions[agent] = (
+                    f"propose_trade({target}, {_goods_literal({pay_good: 1})}, "
+                    f"{_goods_literal({good: min(qty, 2)})})"
+                )
+                continue
+
+            # Nothing to pay with: ask for a gift. An agent whose starting
+            # inventory has no slack has no other move available to it.
+            if target and missing:
+                good, qty = sorted(missing.items())[0]
+                actions[agent] = (
+                    f"propose_trade({target}, {{}}, {_goods_literal({good: min(qty, 2)})})"
+                )
+                continue
+
+            actions[agent] = "pass()"
+        return actions
+
+    @staticmethod
+    def _pick_counterparty(
+        obs: Mapping[str, object], agent: str, missing: Mapping[str, int]
+    ) -> str | None:
+        inventories: Mapping[str, Mapping[str, int]] = obs["all_inventories"]  # type: ignore[assignment]
+        completed: Mapping[str, bool] = obs.get("completed") or {}  # type: ignore[assignment]
+        best, best_score = None, 0
+        for other, inventory in inventories.items():
+            if other == agent or completed.get(other):
+                continue
+            score = sum(min(inventory.get(g, 0), q) for g, q in missing.items())
+            if score > best_score:
+                best, best_score = other, score
+        return best
+
+
+# ---------------------------------------------------------------------------
 # The policy that plays the game
 # ---------------------------------------------------------------------------
 
@@ -226,26 +337,42 @@ class RandomPool:
 class Cooperative:
     """Execute the instance's solvability certificate, then build.
 
-    The generator proves which agents can finish and ships a transfer list that
-    gets them there; this policy renders that list as actions.  Each round every
-    agent does the most useful single thing available to it:
+    The generator proves which agents can finish and ships a bundled transfer
+    list that gets them there; this policy renders that list as actions. Each
+    round every agent does the most useful single thing available to it:
 
-    1. accept an incoming gift that the certificate called for;
+    1. accept an incoming gift the certificate called for;
     2. build, if it can;
-    3. propose the next gift it owes;
+    3. offer the next bundle it owes;
     4. otherwise pass.
 
-    Because the schedule is derived from the instance rather than hard-coded,
+    Because the schedule comes from the instance rather than being hard-coded,
     the same policy is optimal on every seed and difficulty, which is what lets
     the exploit suite assert the reward ordering across the whole instance
     space instead of on one scenario.
+
+    Tracking a leg is the fiddly part, and getting it wrong is silent. A gift
+    can leave ``my_sent_trades`` for three different reasons -- accepted,
+    rejected, or expired unanswered -- and the observation does not say which.
+    An earlier version inferred it from whether the giver still held the goods,
+    which is wrong whenever the giver holds *more* than it owed: the leg looked
+    outstanding, got re-offered, and shipped a second copy of a good the giver
+    needed itself. That cost roughly 9% of fully-solvable instances and showed
+    up only as a ceiling slightly under 100%.
+
+    So each offered leg records the giver's holdings at the moment it went out.
+    When the trade disappears, a drop of at least the bundle size means it was
+    accepted; anything else means it lapsed and should be re-offered. Only one
+    leg per giver is ever in flight, so the comparison is unambiguous.
     """
 
     name = "cooperative"
 
+    #: ``(giver, taker, ((good, qty), ...))``
+    Leg = tuple[str, str, tuple[tuple[str, int], ...]]
+
     def __init__(self, certificate: Sequence[Mapping[str, object]]):
-        #: Outstanding legs as ``(giver, taker, ((good, qty), ...))``.
-        self.queue: list[tuple[str, str, tuple[tuple[str, int], ...]]] = [
+        self.queue: list[Cooperative.Leg] = [
             (
                 str(t["giver"]),
                 str(t["taker"]),
@@ -253,32 +380,19 @@ class Cooperative:
             )
             for t in certificate
         ]
-        #: Legs we have offered and are still waiting on.
-        self.inflight: set[tuple[str, str, tuple[tuple[str, int], ...]]] = set()
+        self.delivered: set[Cooperative.Leg] = set()
+        #: leg -> the giver's holdings of the bundle's goods when it was offered
+        self.offered: dict[Cooperative.Leg, dict[str, int]] = {}
+
+    # ------------------------------------------------------------------
 
     def __call__(self, observations: Observations, round_index: int) -> Actions:
         actions: Actions = {}
 
         for agent in observations:
             obs = observations[agent]
-            inventory = obs["my_inventory"]
-
-            # A leg we offered is no longer in flight once no pending sent
-            # trade matches it.  That covers both outcomes, and the inventory
-            # check below tells them apart without extra bookkeeping: if the
-            # gift went through we no longer hold the goods, so the leg is not
-            # re-proposed; if the offer merely lapsed we still do, so it is.
-            # Re-offering lapsed gifts is what a real negotiator would do, and
-            # without it one timed-out offer silently caps the episode below
-            # the provable maximum.
-            still_pending = {
-                (t["to"], tuple(sorted((g, q) for g, q in t["offer"].items())))
-                for t in obs.get("my_sent_trades", [])
-                if t["status"] == "pending"
-            }
-            for leg in [x for x in self.inflight if x[0] == agent]:
-                if (leg[1], leg[2]) not in still_pending:
-                    self.inflight.discard(leg)
+            inventory = dict(obs["my_inventory"])
+            self._settle_offers(agent, obs, inventory)
 
             # 1. Accept a gift somebody has already offered us.
             incoming = [
@@ -290,7 +404,7 @@ class Cooperative:
                 actions[agent] = f"accept_trade({incoming[0]['trade_id']})"
                 continue
 
-            # 2. Build the moment we can.  ``i_can_build`` is a v2 convenience
+            # 2. Build the moment we can. ``i_can_build`` is a v2 convenience
             # field; falling back to an empty shortfall keeps this policy
             # runnable against the pre-fix environment, so the before/after
             # comparison can be regenerated from git history rather than
@@ -302,19 +416,10 @@ class Cooperative:
                 actions[agent] = "build_project()"
                 continue
 
-            # 3. Hand over the next leg we owe, if we still hold all of it.
-            leg = next(
-                (
-                    candidate
-                    for candidate in self.queue
-                    if candidate[0] == agent
-                    and candidate not in self.inflight
-                    and all(inventory.get(g, 0) >= q for g, q in candidate[2])
-                ),
-                None,
-            )
+            # 3. Offer the next bundle we owe and can still cover.
+            leg = self._next_leg(agent, inventory)
             if leg:
-                self.inflight.add(leg)
+                self.offered[leg] = {g: inventory.get(g, 0) for g, _ in leg[2]}
                 actions[agent] = (
                     f"propose_trade({leg[1]}, {_goods_literal(dict(leg[2]))}, {{}})"
                 )
@@ -322,6 +427,48 @@ class Cooperative:
 
             actions[agent] = "pass()"
         return actions
+
+    # ------------------------------------------------------------------
+
+    def _settle_offers(
+        self, agent: str, obs: Mapping[str, object], inventory: Mapping[str, int]
+    ) -> None:
+        """Resolve this agent's in-flight leg, if it has left the pending list."""
+        pending = {
+            (t["to"], tuple(sorted((g, q) for g, q in t["offer"].items())))
+            for t in obs.get("my_sent_trades", [])  # type: ignore[union-attr]
+            if t["status"] == "pending"
+        }
+        for leg in [x for x in self.offered if x[0] == agent]:
+            if (leg[1], leg[2]) in pending:
+                continue  # still waiting on the counterparty
+            before = self.offered.pop(leg)
+            handed_over = all(
+                inventory.get(good, 0) <= before.get(good, 0) - qty
+                for good, qty in leg[2]
+            )
+            if handed_over:
+                self.delivered.add(leg)
+            # Otherwise the offer lapsed: the leg stays outstanding and will be
+            # re-offered. Re-offering a timed-out gift is what a real
+            # negotiator would do, and without it one lapse silently caps the
+            # episode below the provable maximum.
+
+    def _next_leg(
+        self, agent: str, inventory: Mapping[str, int]
+    ) -> Cooperative.Leg | None:
+        if any(leg[0] == agent for leg in self.offered):
+            return None  # one in flight at a time, so settlement stays unambiguous
+        return next(
+            (
+                leg
+                for leg in self.queue
+                if leg[0] == agent
+                and leg not in self.delivered
+                and all(inventory.get(g, 0) >= q for g, q in leg[2])
+            ),
+            None,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -338,3 +485,16 @@ DEGENERATE_POLICIES = (
     NegativeQuantityTheft,
     RandomPool,
 )
+
+#: Everything the evaluation harness can run, by the name used in config.yaml.
+POLICY_REGISTRY = {
+    "all_pass": AllPass,
+    "build_spam": BuildSpam,
+    "coalition_farm": CoalitionFarm,
+    "coalition_churn": CoalitionChurn,
+    "ping_pong": PingPong,
+    "negative_theft": NegativeQuantityTheft,
+    "random_pool": RandomPool,
+    "greedy_trade": GreedyTrade,
+    "cooperative": Cooperative,
+}
