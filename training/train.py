@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""
+train.py
+--------
+GRPO fine-tuning on the Coalition Market, driven entirely by ``config.yaml``.
+
+Why a script and not a notebook
+-------------------------------
+v1's settings lived in notebook cells, and the notebook in the repository
+described a different experiment from the one that produced the reported
+number: 60 rollout episodes against 30, three epochs against one,
+``max_seq_length`` 1024 against 768, 12 rounds against 10, a merged 16-bit
+export against LoRA adapters.  Nothing connected the two -- no config, no run
+record, no seed log -- so 14.20 could not be reproduced from the repo.
+
+Everything here reads ``config.yaml``, and every artefact is written beside a
+run record naming the commit, the config fingerprint, the dependency versions
+and the exact seed ranges.  ``training/train.ipynb`` is a thin wrapper that
+calls into this file, so the notebook and the script cannot diverge.
+
+Dry run
+-------
+``--dry-run`` exercises the whole pipeline -- config, rollout collection,
+dataset construction, reward functions, held-out evaluation -- with a scripted
+stand-in for the model and no GPU. Use it before spending Kaggle hours::
+
+    python training/train.py --dry-run --inprocess
+
+Stages
+------
+1. Held-out evaluation of the *base* model, so "before" is measured on the
+   same grid as "after" rather than against a random-action baseline.
+2. Rollout collection on training seeds, producing ``(prompt, completion,
+   env_reward)`` triples.
+3. GRPO, with the format reward checking only whether the action is
+   *readable* -- legality is priced by the environment, which is the only
+   place that knows the game state.
+4. Held-out evaluation of the trained model, on seeds disjoint from training.
+5. LoRA adapters, both evaluation reports and the run record, written to the
+   output directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import random
+import statistics
+import sys
+from collections.abc import Callable
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _p in (
+    _ROOT,
+    os.path.join(_ROOT, "environment"),
+    os.path.join(_ROOT, "tests"),
+    os.path.join(_ROOT, "scripts"),
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from eval import quiet_server_logs  # noqa: E402  (scripts/ is on sys.path)
+
+from coalition_market.actions import is_well_formed  # noqa: E402
+from coalition_market.config import Config, load_config, run_record  # noqa: E402
+from coalition_market.llm_policy import LLMPolicy  # noqa: E402
+from coalition_market.prompt import SYSTEM_PROMPT, render_observation  # noqa: E402
+from coalition_market.runner import (  # noqa: E402
+    EnvClient,
+    HttpEnvClient,
+    InProcessEnvClient,
+    run_episode,
+)
+
+log = logging.getLogger("train")
+
+
+# ---------------------------------------------------------------------------
+# Reward functions for GRPO
+# ---------------------------------------------------------------------------
+
+
+def extract_completions(completions) -> list[str]:
+    """Pull action text out of whatever shape TRL hands the reward function."""
+    out: list[str] = []
+    for item in completions:
+        if isinstance(item, list):
+            text = item[-1].get("content", "") if item else ""
+        elif isinstance(item, dict):
+            text = item.get("content", "")
+        else:
+            text = str(item)
+        out.append(text.strip())
+    return out
+
+
+def make_reward_functions(config: Config) -> list[Callable]:
+    """Build the reward function list from config.
+
+    ``reward_format`` delegates to :func:`coalition_market.actions.is_well_formed`
+    -- the same code the server parses with. v1 used a separate regex list that
+    disagreed with the parser on 8 of 22 realistic model outputs, rejecting
+    gifts and coalitions without descriptions (both legal, and gifts are
+    *necessary*) while accepting a negative quantity that drained the
+    counterparty.
+
+    The "strategic" bonus -- a flat reward for any non-``pass`` action -- is off
+    by default. It paid for activity irrespective of whether the activity was
+    legal or useful, and 56% of the actions it rewarded were refused by the
+    environment. Activity is not progress, and the environment already prices
+    progress.
+    """
+    weight = config.reward_funcs.format_weight
+    penalty = config.reward_funcs.format_penalty
+
+    def reward_format(completions, **kwargs) -> list[float]:
+        return [
+            weight if is_well_formed(a) else -penalty
+            for a in extract_completions(completions)
+        ]
+
+    def reward_env(completions, reward=None, **kwargs) -> list[float]:
+        if reward is None:
+            return [0.0] * len(completions)
+        if isinstance(reward, (int, float)):
+            return [float(reward)] * len(completions)
+        return [float(r) for r in reward]
+
+    functions: list[Callable] = [reward_format, reward_env]
+
+    if config.reward_funcs.use_strategic_bonus:
+        def reward_strategic(completions, **kwargs) -> list[float]:
+            return [
+                0.3 if (a != "pass()" and is_well_formed(a)) else 0.0
+                for a in extract_completions(completions)
+            ]
+
+        functions.insert(1, reward_strategic)
+
+    return functions
+
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+
+
+def make_env_client(config: Config) -> EnvClient:
+    if config.env.in_process:
+        log.info("environment: in-process FastAPI app")
+        return InProcessEnvClient()
+    log.info("environment: %s", config.env.url)
+    client = HttpEnvClient(config.env.url)
+    # Fail now, with a clear message, rather than 40 episodes in.
+    probe = client.reset({"seed": 0, "max_rounds": config.env.max_rounds})
+    if "session_id" not in probe:
+        raise SystemExit(f"environment at {config.env.url} is not answering: {probe}")
+    client.close({"session_id": probe["session_id"]})
+    return client
+
+
+# ---------------------------------------------------------------------------
+# Rollouts
+# ---------------------------------------------------------------------------
+
+
+def collect_rollouts(
+    config: Config, client: EnvClient, policy, *, episodes: int | None = None
+) -> tuple[list[dict], list[dict]]:
+    """Play training episodes and return ``(samples, episode_rows)``.
+
+    Seeds come from the training range only, sampled deterministically from the
+    GRPO seed so a rerun of the same config sees the same episodes.
+    """
+    episodes = episodes if episodes is not None else config.rollout.episodes
+    rng = random.Random(config.grpo.seed)
+    train_seeds = config.instances.train_seed_list()
+    difficulties = list(config.instances.train_difficulties)
+
+    samples: list[dict] = []
+    rows: list[dict] = []
+
+    for index in range(episodes):
+        seed = rng.choice(train_seeds)
+        difficulty = difficulties[index % len(difficulties)]
+        if hasattr(policy, "reset"):
+            policy.reset()
+        result = run_episode(
+            client,
+            policy,
+            seed=seed,
+            difficulty=difficulty,
+            max_rounds=config.env.max_rounds,
+            collect_samples=True,
+            render_prompt=render_observation,
+        )
+        samples.extend(result.samples)
+        rows.append(result.as_row())
+        if (index + 1) % 10 == 0:
+            recent = rows[-10:]
+            log.info(
+                "rollout %d/%d | last 10: welfare %.2f, completion %.0f%%, invalid %.0f%% | %d samples",
+                index + 1,
+                episodes,
+                statistics.fmean(r["total_reward"] for r in recent),
+                100 * statistics.fmean(r["completion_rate"] for r in recent),
+                100 * statistics.fmean(r["invalid_action_rate"] for r in recent),
+                len(samples),
+            )
+
+    return samples, rows
+
+
+def build_dataset(samples: list[dict]):
+    from datasets import Dataset
+
+    return Dataset.from_list(
+        [
+            {
+                "prompt": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": s["prompt"]},
+                ],
+                "completion": s["completion"],
+                "reward": float(s["reward"]),
+            }
+            for s in samples
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+
+
+def load_model(config: Config):
+    """Load the base model with Unsloth and attach LoRA adapters."""
+    import torch
+    from unsloth import FastLanguageModel
+
+    if not torch.cuda.is_available():
+        raise SystemExit(
+            "no CUDA device found. Training needs a GPU; use --dry-run to "
+            "exercise the pipeline without one."
+        )
+    log.info("GPU: %s", torch.cuda.get_device_name(0))
+
+    model, tokenizer = FastLanguageModel.from_pretrained(
+        model_name=config.model.base,
+        max_seq_length=config.model.max_seq_length,
+        dtype=None,
+        load_in_4bit=config.model.load_in_4bit,
+        token=os.getenv("HF_TOKEN"),
+    )
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=config.lora.r,
+        target_modules=list(config.lora.target_modules),
+        lora_alpha=config.lora.alpha,
+        lora_dropout=config.lora.dropout,
+        bias="none",
+        use_gradient_checkpointing="unsloth",
+        random_state=config.grpo.seed,
+    )
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    log.info(
+        "model loaded | trainable %s / %s (%.2f%%)",
+        f"{trainable:,}",
+        f"{total:,}",
+        100 * trainable / total,
+    )
+    return model, tokenizer
+
+
+def make_model_policy(model, tokenizer, config: Config) -> LLMPolicy:
+    """A policy that generates with ``model.generate`` and a KV cache.
+
+    Direct generation rather than a ``transformers`` pipeline: the pipeline's
+    batching and post-processing cost 2-3x on single short completions, and
+    actions are about 15 tokens.
+    """
+    import torch
+
+    def generate(messages: list[dict]) -> str:
+        input_ids = tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt"
+        ).to(model.device)
+        with torch.no_grad():
+            out = model.generate(
+                input_ids,
+                max_new_tokens=config.rollout.max_new_tokens,
+                temperature=config.rollout.temperature,
+                do_sample=True,
+                use_cache=True,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+        return tokenizer.decode(
+            out[0, input_ids.shape[-1] :], skip_special_tokens=True
+        )
+
+    # Local generation is GPU-bound, so threading the four agents only adds
+    # contention; the HTTP-backed policy is the one that benefits.
+    return LLMPolicy(generate=generate, parallel=False, name=config.model.base)
+
+
+class ScriptedStandIn:
+    """A stand-in generator for ``--dry-run``.
+
+    Emits a realistic mix: mostly well-formed actions, some prose, some
+    malformed syntax -- so the reward functions, the dataset builder and the
+    emission report all see the shapes they will see in a real run.
+    """
+
+    SHAPES = (
+        "pass()",
+        "build_project()",
+        "propose_trade(B, {Iron: 1}, {Stone: 1})",
+        "propose_trade(ANY, {Wood: 2}, {})",
+        "form_coalition([B, C], share what we can)",
+        "accept_trade(abc12345)",
+        "I think I should wait and see what B does.",
+        "propose_trade(B, {Iron: 1}",
+        "```\npass()\n```",
+    )
+
+    def __init__(self, seed: int = 0):
+        self.rng = random.Random(seed)
+
+    def __call__(self, messages: list[dict]) -> str:
+        return self.rng.choice(self.SHAPES)
+
+
+# ---------------------------------------------------------------------------
+# Training
+# ---------------------------------------------------------------------------
+
+
+def train_grpo(model, tokenizer, dataset, config: Config, output_dir: str):
+    import torch
+    from trl import GRPOConfig, GRPOTrainer
+    from unsloth import FastLanguageModel
+
+    FastLanguageModel.for_training(model)
+    grpo = config.grpo
+
+    args = GRPOConfig(
+        output_dir=os.path.join(output_dir, "checkpoints"),
+        num_train_epochs=grpo.num_train_epochs,
+        per_device_train_batch_size=grpo.per_device_train_batch_size,
+        gradient_accumulation_steps=grpo.gradient_accumulation_steps,
+        learning_rate=grpo.learning_rate,
+        warmup_ratio=grpo.warmup_ratio,
+        lr_scheduler_type=grpo.lr_scheduler_type,
+        max_grad_norm=grpo.max_grad_norm,
+        num_generations=grpo.num_generations,
+        max_prompt_length=grpo.max_prompt_length,
+        max_completion_length=grpo.max_completion_length,
+        beta=grpo.beta,
+        optim=grpo.optim,
+        fp16=not torch.cuda.is_bf16_supported(),
+        bf16=torch.cuda.is_bf16_supported(),
+        logging_steps=grpo.logging_steps,
+        save_steps=grpo.save_steps,
+        save_total_limit=grpo.save_total_limit,
+        report_to="none",
+        seed=grpo.seed,
+        dataloader_num_workers=0,
+    )
+
+    trainer = GRPOTrainer(
+        model=model,
+        processing_class=tokenizer,
+        reward_funcs=make_reward_functions(config),
+        args=args,
+        train_dataset=dataset,
+    )
+    result = trainer.train()
+    log.info(
+        "training complete | loss %.4f | steps %d",
+        result.training_loss,
+        result.global_step,
+    )
+    return {"training_loss": result.training_loss, "global_step": result.global_step}
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--output-dir", default="outputs")
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="exercise the pipeline with a scripted stand-in and no GPU",
+    )
+    ap.add_argument("--inprocess", action="store_true", help="run the env locally")
+    ap.add_argument("--episodes", type=int, default=None, help="override rollout count")
+    ap.add_argument("--skip-base-eval", action="store_true")
+    ap.add_argument(
+        "--eval-seeds",
+        type=int,
+        nargs=2,
+        metavar=("START", "STOP"),
+        default=None,
+        help="override the held-out eval range",
+    )
+    ap.add_argument("--push", action="store_true", help="push adapters to the Hub")
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
+    )
+    # The environment server and the HTTP client log a line per request, which
+    # buries the training progress under thousands of 200 OKs.
+    quiet_server_logs()
+
+    config = load_config(args.config)
+    if args.inprocess or args.dry_run:
+        config.env.url = "inprocess"
+    if args.dry_run and not args.eval_seeds:
+        # A dry run is a smoke test of the pipeline, not a measurement: shrink
+        # the held-out grid so it finishes in seconds instead of sweeping the
+        # full 40 seeds x 5 difficulties x 5 policies.
+        start = config.instances.eval_seeds[0]
+        config.instances.eval_seeds = [start, start + 3]
+        config.instances.eval_difficulties = [0.0, 0.5]
+        config.validate()
+    if args.eval_seeds:
+        config.instances.eval_seeds = list(args.eval_seeds)
+        config.validate()
+    os.makedirs(args.output_dir, exist_ok=True)
+    log.info(
+        "config %s (fingerprint %s)", config.source_path, config.fingerprint()
+    )
+    log.info(
+        "train seeds %s (%d) | eval seeds %s (%d) | overlap %d",
+        list(config.instances.train_seeds),
+        len(config.instances.train_seed_list()),
+        list(config.instances.eval_seeds),
+        len(config.instances.eval_seed_list()),
+        len(config.instances.overlap()),
+    )
+
+    client = make_env_client(config)
+
+    if args.dry_run:
+        model = tokenizer = None
+        policy = LLMPolicy(
+            generate=ScriptedStandIn(config.grpo.seed), parallel=False, name="stand-in"
+        )
+    else:
+        model, tokenizer = load_model(config)
+        policy = make_model_policy(model, tokenizer, config)
+
+    artefacts: dict[str, object] = {}
+
+    # --- 1. before, on the held-out grid -------------------------------
+    if not args.skip_base_eval:
+        from eval import evaluate  # noqa: E402  (scripts/ is on sys.path)
+
+        log.info("evaluating the base model on held-out instances")
+        before = evaluate(config, extra_policies={"model": policy}, client=client)
+        _write(os.path.join(args.output_dir, "eval_before.json"), before)
+        artefacts["eval_before"] = "eval_before.json"
+
+    # --- 2. rollouts ---------------------------------------------------
+    log.info("collecting rollouts")
+    samples, rollout_rows = collect_rollouts(
+        config, client, policy, episodes=args.episodes
+    )
+    log.info("collected %d samples from %d episodes", len(samples), len(rollout_rows))
+    _write(os.path.join(args.output_dir, "rollouts.json"), rollout_rows)
+
+    # --- 3. GRPO -------------------------------------------------------
+    if args.dry_run:
+        log.info("dry run: checking the reward functions against the samples")
+        functions = make_reward_functions(config)
+        batch = [[{"role": "assistant", "content": s["completion"]}] for s in samples[:64]]
+        scored = {
+            fn.__name__: functions[i](batch, reward=[s["reward"] for s in samples[:64]])
+            for i, fn in enumerate(functions)
+        }
+        for name, values in scored.items():
+            log.info(
+                "  %s: mean %.3f over %d completions",
+                name,
+                statistics.fmean(values),
+                len(values),
+            )
+        training_stats = {"dry_run": True}
+    else:
+        dataset = build_dataset(samples)
+        log.info("dataset: %d rows", len(dataset))
+        training_stats = train_grpo(
+            model, tokenizer, dataset, config, args.output_dir
+        )
+
+    # --- 4. after, same grid -------------------------------------------
+    from eval import evaluate  # noqa: E402
+
+    log.info("evaluating on held-out instances")
+    if not args.dry_run:
+        from unsloth import FastLanguageModel
+
+        FastLanguageModel.for_inference(model)
+    policy.reset()
+    after = evaluate(config, extra_policies={"model": policy}, client=client)
+    _write(os.path.join(args.output_dir, "eval_after.json"), after)
+    artefacts["eval_after"] = "eval_after.json"
+
+    # --- 5. adapters and the record ------------------------------------
+    if not args.dry_run:
+        adapter_dir = os.path.join(args.output_dir, "adapters")
+        model.save_pretrained(adapter_dir)
+        tokenizer.save_pretrained(adapter_dir)
+        log.info("LoRA adapters saved to %s", adapter_dir)
+        artefacts["adapters"] = "adapters"
+        if args.push:
+            repo = config.model.output_repo
+            model.push_to_hub(repo, token=os.getenv("HF_TOKEN"))
+            tokenizer.push_to_hub(repo, token=os.getenv("HF_TOKEN"))
+            log.info("pushed to https://huggingface.co/%s", repo)
+            artefacts["hub_repo"] = repo
+
+    record = run_record(
+        config,
+        stage="train",
+        dry_run=args.dry_run,
+        rollout_episodes=len(rollout_rows),
+        rollout_samples=len(samples),
+        training=training_stats,
+        emission_report=policy.report(),
+        artefacts=artefacts,
+    )
+    _write(os.path.join(args.output_dir, "run_record.json"), record)
+
+    log.info("done. artefacts in %s", os.path.abspath(args.output_dir))
+    log.info(
+        "compare with: python scripts/eval.py --compare %s %s",
+        os.path.join(args.output_dir, "eval_before.json"),
+        os.path.join(args.output_dir, "eval_after.json"),
+    )
+    return 0
+
+
+def _write(path: str, payload) -> None:
+    with open(path, "w") as handle:
+        json.dump(payload, handle, indent=2)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

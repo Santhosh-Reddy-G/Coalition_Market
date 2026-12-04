@@ -1,0 +1,109 @@
+# Coalition Market — the whole experiment, in one file.
+#
+# v1 kept its settings in notebook cells, and the notebook in the repo did not
+# describe the run that produced the reported result: the repo said 60 rollout
+# episodes, 3 epochs, max_seq_length 1024, 12 rounds and a merged 16-bit export,
+# while the write-up described 30 episodes, 1 epoch, 768, 10 rounds and LoRA
+# adapters. Anyone who cloned the repo and ran it got a different experiment,
+# and nothing tied the two together — no config, no logged run, no seed record.
+#
+# So: one file, read by training, evaluation and the run record alike. Change a
+# number here and every consumer sees it. `scripts/eval.py --config` and
+# `training/train.py --config` both take this path.
+
+env:
+  # Where the environment lives. The Hugging Face Space for training rollouts;
+  # "inprocess" runs the FastAPI app in the same process, which is what CI and
+  # local measurement use so results come from the working tree.
+  url: https://santhosh-14146-coalition-market-env.hf.space
+  max_rounds: 12
+  # Difficulty for training rollouts. 0.0 deliberately, not 0.5: measured over
+  # 12 seeds per level, the heuristic `greedy_trade` baseline completes 31% of
+  # the provable maximum at 0.0 against the oracle's 96% — a 65-point gap for a
+  # policy to learn into. At 0.25 and above the heuristic collapses to 0-6%,
+  # which leaves a 1.5B model nothing to climb and would produce another run
+  # where reward moves and behaviour does not. Train where there is headroom;
+  # report the harder levels as generalisation.
+  difficulty: 0.0
+
+instances:
+  # Train and evaluate on disjoint seed ranges. v1 had no held-out condition at
+  # all — `seed` was accepted and never used, so every baseline, rollout and
+  # eval episode was the same scenario and the reported number was a
+  # training-set number.
+  train_seeds: [0, 1000]       # half-open range
+  eval_seeds: [10000, 10040]
+  # Difficulties to draw training rollouts from. Keep this at or below the
+  # level where a competent heuristic still scores, or there is no gradient.
+  train_difficulties: [0.0, 0.25]
+  # Difficulties to sweep in evaluation. 0.0 = every agent can finish,
+  # 1.0 = only one can. Reporting across the axis is the interesting result.
+  eval_difficulties: [0.0, 0.25, 0.5, 0.75, 1.0]
+
+model:
+  base: Qwen/Qwen2.5-1.5B-Instruct
+  max_seq_length: 1024
+  load_in_4bit: true
+  # Where the trained adapters go. LoRA adapters only, ~0.1 GB, not a merged
+  # 16-bit model — the merge is a 3 GB upload that nobody needs to reproduce
+  # the result.
+  output_repo: coalition-market-qwen2.5-grpo
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+rollout:
+  episodes: 60
+  temperature: 0.4
+  max_new_tokens: 48
+
+grpo:
+  num_train_epochs: 1
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 2
+  learning_rate: 5.0e-5
+  warmup_ratio: 0.05
+  lr_scheduler_type: cosine
+  max_grad_norm: 0.3
+  num_generations: 4
+  max_prompt_length: 512
+  max_completion_length: 48
+  # KL penalty against the base model.
+  beta: 0.01
+  optim: adamw_8bit
+  logging_steps: 5
+  save_steps: 50
+  save_total_limit: 3
+  seed: 42
+
+reward_funcs:
+  # Weight on the training-time format reward. It checks only whether the
+  # environment could *read* the action — legality is priced by the
+  # environment, which is the only place that knows the game state. v1's
+  # format reward paid the full +0.8 for 56% of actions the environment then
+  # rejected.
+  format_weight: 0.5
+  format_penalty: 0.3
+  # Whether to include the old "any non-pass action is good" term. Off by
+  # default: it rewarded activity for its own sake, which is most of why
+  # coalition spam looked like progress.
+  use_strategic_bonus: false
+
+eval:
+  # Episodes per (seed, difficulty) cell. Scripted policies are deterministic
+  # given a seed, so repeats only matter for the model policy.
+  repeats: 1
+  confidence: 0.95
+  # Baselines every report must include, so the model is never compared only
+  # against random.
+  baselines: [random_pool, all_pass, greedy_trade, cooperative]
