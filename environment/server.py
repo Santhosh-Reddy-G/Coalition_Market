@@ -277,6 +277,12 @@ def close(req: CloseRequest) -> dict:
     return {"closed": True, "session_id": req.session_id}
 
 
+@app.get("/snapshot/{session_id}")
+def get_snapshot(session_id: str) -> dict:
+    """Full serializable state snapshot for live GRPO completion scoring."""
+    return _get_session(session_id).to_snapshot()
+
+
 @app.get("/state/{session_id}")
 def get_state(session_id: str) -> dict:
     """Debug dump.  Reveals private goals, so it is for evaluators, not agents."""

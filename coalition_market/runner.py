@@ -114,6 +114,16 @@ class HttpEnvClient:
         except Exception:
             return {"closed": False}
 
+    def snapshot(self, session_id: str) -> dict | None:
+        request = urllib.request.Request(
+            f"{self.base_url}/snapshot/{session_id}", method="GET"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return json.loads(response.read())
+        except Exception:
+            return None
+
 
 class InProcessEnvClient:
     """Drives the FastAPI app in this process, with no network at all.
@@ -140,6 +150,12 @@ class InProcessEnvClient:
 
     def close(self, body: dict) -> dict:
         return self._client.post("/close", json=body).json()
+
+    def snapshot(self, session_id: str) -> dict | None:
+        import server as server_module
+
+        market = server_module.SESSIONS.get(session_id)
+        return market.to_snapshot() if market is not None else None
 
     def health(self) -> dict:
         return self._client.get("/health").json()
@@ -273,11 +289,20 @@ def run_episode(
 
     try:
         done = False
+        snap_fn = getattr(client, "snapshot", None)
         while not done:
             prompts = (
                 {a: render_prompt(observations[a], a) for a in agent_ids}
                 if collect_samples and render_prompt
                 else {}
+            )
+            pre_snapshot = (
+                snap_fn(session_id)
+                if (collect_samples and snap_fn is not None)
+                else None
+            )
+            pre_snapshot_json = (
+                json.dumps(pre_snapshot) if pre_snapshot is not None else ""
             )
             actions = policy(observations, round_index)
             response = client.step(
@@ -296,6 +321,11 @@ def run_episode(
                 if not result["success"]:
                     invalid += 1
                 if collect_samples and prompts:
+                    others = {
+                        a: actions.get(a, "pass()")
+                        for a in agent_ids
+                        if a != agent
+                    }
                     samples.append(
                         {
                             "prompt": prompts[agent],
@@ -303,6 +333,9 @@ def run_episode(
                             "reward": float(reward),
                             "action_type": kind,
                             "accepted": bool(result["success"]),
+                            "agent_id": agent,
+                            "state_snapshot": pre_snapshot_json,
+                            "other_actions": json.dumps(others),
                         }
                     )
 

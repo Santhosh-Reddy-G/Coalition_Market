@@ -647,6 +647,113 @@ class MarketState:
         self._log(f"--- Round {self.current_round} begins ---")
 
     # ------------------------------------------------------------------
+    # Serialization (for live GRPO reward scoring)
+    # ------------------------------------------------------------------
+
+    def to_snapshot(self) -> dict:
+        """Serialize full mutable state to a JSON-safe dict."""
+        return {
+            "max_rounds": self.max_rounds,
+            "current_round": self.current_round,
+            "instance": {
+                "seed": self.instance.seed,
+                "difficulty": self.instance.difficulty,
+                "agent_ids": list(self.instance.agent_ids),
+                "goals": dict(self.instance.goals),
+                "inventories": deepcopy(self.instance.inventories),
+                "max_completable": self.instance.max_completable,
+                "winning_set": list(self.instance.winning_set),
+            },
+            "inventories": deepcopy(self.inventories),
+            "goals": dict(self.goals),
+            "trades": {
+                tid: {
+                    "trade_id": t.trade_id,
+                    "from_agent": t.from_agent,
+                    "to_agent": t.to_agent,
+                    "offer_goods": dict(t.offer_goods),
+                    "ask_goods": dict(t.ask_goods),
+                    "round_created": t.round_created,
+                    "status": t.status,
+                    "round_resolved": t.round_resolved,
+                }
+                for tid, t in self.trades.items()
+            },
+            "coalitions": {
+                cid: {
+                    "coalition_id": c.coalition_id,
+                    "proposer": c.proposer,
+                    "members": list(c.members),
+                    "invited": sorted(c.invited),
+                    "shared_goal": c.shared_goal,
+                    "formed_round": c.formed_round,
+                    "active": c.active,
+                    "dissolved_round": c.dissolved_round,
+                    "left_by": list(c.left_by),
+                }
+                for cid, c in self.coalitions.items()
+            },
+            "completed_goals": dict(self.completed_goals),
+            "completed_round": dict(self.completed_round),
+            "coalition_membership": dict(self.coalition_membership),
+            "consumed": dict(self.consumed),
+            "initial_total": dict(self._initial_total),
+            "event_log": list(self.event_log),
+        }
+
+    @classmethod
+    def from_snapshot(cls, snap: dict) -> MarketState:
+        """Reconstruct an exact MarketState from :meth:`to_snapshot`."""
+        inst_d = snap["instance"]
+        instance = Instance(
+            seed=int(inst_d["seed"]),
+            difficulty=float(inst_d["difficulty"]),
+            agent_ids=tuple(inst_d["agent_ids"]),
+            goals=dict(inst_d["goals"]),
+            inventories=deepcopy(inst_d["inventories"]),
+            max_completable=int(inst_d["max_completable"]),
+            winning_set=tuple(inst_d["winning_set"]),
+        )
+        market = cls(max_rounds=int(snap["max_rounds"]), instance=instance)
+        market.current_round = int(snap["current_round"])
+        market.inventories = deepcopy(snap["inventories"])
+        market.goals = dict(snap["goals"])
+        market.trades = {
+            tid: TradeOffer(
+                trade_id=t["trade_id"],
+                from_agent=t["from_agent"],
+                to_agent=t["to_agent"],
+                offer_goods=dict(t["offer_goods"]),
+                ask_goods=dict(t["ask_goods"]),
+                round_created=int(t["round_created"]),
+                status=t["status"],
+                round_resolved=t["round_resolved"],
+            )
+            for tid, t in snap["trades"].items()
+        }
+        market.coalitions = {
+            cid: Coalition(
+                coalition_id=c["coalition_id"],
+                proposer=c["proposer"],
+                members=list(c["members"]),
+                invited=set(c["invited"]),
+                shared_goal=c["shared_goal"],
+                formed_round=int(c["formed_round"]),
+                active=bool(c["active"]),
+                dissolved_round=c["dissolved_round"],
+                left_by=list(c["left_by"]),
+            )
+            for cid, c in snap["coalitions"].items()
+        }
+        market.completed_goals = dict(snap["completed_goals"])
+        market.completed_round = dict(snap["completed_round"])
+        market.coalition_membership = dict(snap["coalition_membership"])
+        market.consumed = dict(snap["consumed"])
+        market._initial_total = dict(snap["initial_total"])
+        market.event_log = list(snap["event_log"])
+        return market
+
+    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 

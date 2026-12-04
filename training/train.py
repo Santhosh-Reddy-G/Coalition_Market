@@ -121,12 +121,69 @@ def make_reward_functions(config: Config) -> list[Callable]:
             for a in extract_completions(completions)
         ]
 
-    def reward_env(completions, reward=None, **kwargs) -> list[float]:
-        if reward is None:
-            return [0.0] * len(completions)
-        if isinstance(reward, (int, float)):
-            return [float(reward)] * len(completions)
-        return [float(r) for r in reward]
+    def reward_env(
+        completions,
+        reward=None,
+        agent_id=None,
+        state_snapshot=None,
+        other_actions=None,
+        **kwargs,
+    ) -> list[float]:
+        """Score each sampled completion live against its pre-step MarketState.
+
+        If snapshot columns are absent (e.g. legacy unit tests), falls back to
+        the static rollout ``reward``.  With snapshots present, every one of
+        GRPO's ``num_generations`` completions for the same prompt is evaluated
+        independently on the actual environment state, so illegal moves,
+        valid trades, and goal completions produce distinct within-group
+        advantages instead of cancelling out.
+        """
+        actions = extract_completions(completions)
+        if state_snapshot is None or agent_id is None or other_actions is None:
+            if reward is None:
+                return [0.0] * len(actions)
+            if isinstance(reward, (int, float)):
+                return [float(reward)] * len(actions)
+            return [float(r) for r in reward]
+
+        from market_state import MarketState  # noqa: E402
+        from reward import RubricScorer, snapshot_potentials  # noqa: E402
+        from server import _rotated_order, apply_action  # noqa: E402
+
+        scorer = RubricScorer()
+        scores: list[float] = []
+        for idx, (comp, aid, snap_json, others_json) in enumerate(
+            zip(actions, agent_id, state_snapshot, other_actions)
+        ):
+            if not snap_json:
+                fallback = (
+                    float(reward[idx])
+                    if isinstance(reward, (list, tuple))
+                    else float(reward or 0.0)
+                )
+                scores.append(fallback)
+                continue
+
+            market = MarketState.from_snapshot(json.loads(snap_json))
+            round_actions = json.loads(others_json) if others_json else {}
+            round_actions[aid] = comp
+
+            market.begin_step()
+            prev_potentials = snapshot_potentials(market)
+            order = _rotated_order(market.agent_ids, market.current_round)
+            action_ok = False
+            for a in order:
+                ok, _, _ = apply_action(market, a, round_actions.get(a, "pass()"))
+                if a == aid:
+                    action_ok = ok
+            rb = scorer.compute(
+                market=market,
+                agent_id=aid,
+                prev_potentials=prev_potentials,
+                action_ok=action_ok,
+            )
+            scores.append(float(rb.total))
+        return scores
 
     functions: list[Callable] = [reward_format, reward_env]
 
@@ -329,6 +386,9 @@ def build_dataset(samples: list[dict]):
                 ],
                 "completion": s["completion"],
                 "reward": float(s["reward"]),
+                "agent_id": s.get("agent_id", ""),
+                "state_snapshot": s.get("state_snapshot", ""),
+                "other_actions": s.get("other_actions", "{}"),
             }
             for s in samples
         ]
@@ -599,10 +659,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         log.info("dry run: checking the reward functions against the samples")
         functions = make_reward_functions(config)
-        batch = [[{"role": "assistant", "content": s["completion"]}] for s in samples[:64]]
+        head = samples[:64]
+        batch = [[{"role": "assistant", "content": s["completion"]}] for s in head]
+        reward_kwargs = {
+            "reward": [s["reward"] for s in head],
+            "agent_id": [s.get("agent_id", "") for s in head],
+            "state_snapshot": [s.get("state_snapshot", "") for s in head],
+            "other_actions": [s.get("other_actions", "{}") for s in head],
+        }
         scored = {
-            fn.__name__: functions[i](batch, reward=[s["reward"] for s in samples[:64]])
-            for i, fn in enumerate(functions)
+            fn.__name__: fn(batch, **reward_kwargs)
+            for fn in functions
         }
         for name, values in scored.items():
             log.info(
